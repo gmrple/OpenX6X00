@@ -225,7 +225,11 @@ static evdev_sync_t  fd_sync[FD_N];   /* the input devices' keys down, read back
 static char          ser_name[32];
 static int           ser_last;        /* modem lines as last read */
 static paddle_midi_t midi;
-static bool          left, right;     /* the paddles held */
+static bool          raw_left, raw_right; /* raw press/release before debounce */
+static bool          left, right;         /* debounced paddles held */
+static unsigned      left_sources, right_sources;
+static struct timespec left_press_at, right_press_at;
+static struct timespec reconcile_next;
 static bool          keyed;
 static bool          sending;         /* the keyer here is on an element or its space */
 static iambic_t      k;
@@ -281,21 +285,91 @@ static bool dah(void) {
 
 static void key(bool on) {
     if (on != keyed) {
-        keyed = on;
-        radio_set_morse_key(on);
+        if (!on || radio_set_morse_key(true)) {
+            keyed = on;
+            if (!on) radio_set_morse_key(false);
+        } else {
+            keyed = false;
+        }
     }
 }
 
-/* A paddle pressed or let go: 1 left, 2 right, 0 none */
-static void press(int side, bool on) {
+/* A raw paddle press or release: 1 left, 2 right, 0 none */
+static void press(paddle_src_t src, int side, bool on) {
+    unsigned bit = 1u << src;
     if (side == 1) {
-        left = on;
+        if (on) left_sources |= bit;
+        else left_sources &= ~bit;
+        raw_left = left_sources != 0;
     } else if (side == 2) {
-        right = on;
-    } else {
-        return;
+        if (on) right_sources |= bit;
+        else right_sources &= ~bit;
+        raw_right = right_sources != 0;
     }
-    iambic_paddles(&k, dit(), dah());
+    if (!on) {
+        if (side == 1 && !raw_left) {
+            left = false;
+            left_press_at = (struct timespec){0};
+        } else if (side == 2 && !raw_right) {
+            right = false;
+            right_press_at = (struct timespec){0};
+        }
+        iambic_paddles(&k, dit(), dah());
+    }
+}
+
+#define PADDLE_PRESS_DEBOUNCE_MS 5
+
+static long timespec_elapsed_ms(const struct timespec *since, const struct timespec *now) {
+    if (!since->tv_sec && !since->tv_nsec) return 0;
+    long sec = now->tv_sec - since->tv_sec;
+    long nsec = now->tv_nsec - since->tv_nsec;
+    if (nsec < 0) {
+        sec--;
+        nsec += 1000000000L;
+    }
+    return sec * 1000L + nsec / 1000000L;
+}
+
+/* Paddle presses settle for 5 ms; releases take effect immediately.  This
+ * keeps brief mechanical bounce out of the iambic state machine. */
+static void paddle_debounce(void) {
+    struct timespec now;
+    bool changed = false;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!raw_left) {
+        if (left) changed = true;
+        left = false;
+        left_press_at = (struct timespec){0};
+    } else if (!left) {
+        if (!left_press_at.tv_sec && !left_press_at.tv_nsec) {
+            left_press_at = now;
+        } else if (timespec_elapsed_ms(&left_press_at, &now) >= PADDLE_PRESS_DEBOUNCE_MS) {
+            left = true;
+            changed = true;
+        }
+    }
+    if (!raw_right) {
+        if (right) changed = true;
+        right = false;
+        right_press_at = (struct timespec){0};
+    } else if (!right) {
+        if (!right_press_at.tv_sec && !right_press_at.tv_nsec) {
+            right_press_at = now;
+        } else if (timespec_elapsed_ms(&right_press_at, &now) >= PADDLE_PRESS_DEBOUNCE_MS) {
+            right = true;
+            changed = true;
+        }
+    }
+    if (changed) iambic_paddles(&k, dit(), dah());
+}
+
+static bool timespec_reached(const struct timespec *t) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec > t->tv_sec ||
+           (now.tv_sec == t->tv_sec && now.tv_nsec >= t->tv_nsec);
 }
 
 /* A press or release from a source: a paddle, or with Learn on what was pressed */
@@ -306,7 +380,7 @@ static void got(paddle_src_t src, int code, bool on) {
         if (on) atomic_compare_exchange_strong(&learned, &none, (int)src << 16 | code);
         return;
     }
-    press(paddle_side(src, code, param_i_get(cfg_paddle_map[src]), param_i_get(cfg_paddle_swap)), on);
+    press(src, paddle_side(src, code, param_i_get(cfg_paddle_map[src]), param_i_get(cfg_paddle_swap)), on);
 }
 
 /* SmartCW's note on would be keyed late or into another source's keying: the keyer here on an element or its
@@ -330,8 +404,8 @@ static void midi_note(int note, bool on) {
     }
     switch (what) {
         case SMARTCW_KEYED: smartcw_keyed(&sc, note, on, on && smartcw_busy()); break;
-        case SMARTCW_LEFT:  press(1, on); break;
-        case SMARTCW_RIGHT: press(2, on); break;
+        case SMARTCW_LEFT:  press(PADDLE_SRC_MIDI, 1, on); break;
+        case SMARTCW_RIGHT: press(PADDLE_SRC_MIDI, 2, on); break;
         case SMARTCW_NONE:  break;
         default:            got(PADDLE_SRC_MIDI, note, on);
     }
@@ -351,7 +425,20 @@ static bool smartcw_fd(int n) {
 static void fd_close(int i) {
     if (fd[i] >= 0) close(fd[i]);
     fd[i] = -1;
-    left  = right = false;
+    unsigned bit = 1u << fd_src[i];
+    left_sources &= ~bit;
+    right_sources &= ~bit;
+    raw_left = left_sources != 0;
+    raw_right = right_sources != 0;
+    if (!raw_left) {
+        left = false;
+        left_press_at = (struct timespec){0};
+    }
+    if (!raw_right) {
+        right = false;
+        right_press_at = (struct timespec){0};
+    }
+    iambic_paddles(&k, dit(), dah());
     fd_sync[i] = (evdev_sync_t){0};
     if (i == FD_MIDI) {   /* SmartCW unplugged: its key goes up as the thread looks next, at once */
         sc      = (smartcw_key_t){0};
@@ -374,30 +461,58 @@ static void ser_read(void) {
     ser_last = m;
 }
 
-static void lost_release(uint16_t code, void *arg) {
-    got(fd_src[*(int *)arg], code, false);
-}
-
 /* The kernel's queue of the device's events overflowed (64 of them: this thread held up a while, a keyboard's
  * auto-repeat filling it) and a release among them may be gone: the paddle stayed held, the keyer sending dits or
  * dahs, a straight key (KEY Manual) the carrier, until it was pressed again. The keys are read back (evdev_sync.h):
  * one up now is let go as its release would have, one pressed meanwhile does nothing */
-static void resync(int i) {
+static void reconcile_evdev(int i) {
     unsigned long now[EVDEV_SYNC_LONGS];
-    int           missed;
 
-    evdev_sync_read(fd[i], now);
-    int released = evdev_sync_keys(&fd_sync[i], now, lost_release, &i, &missed);
+    if (!evdev_sync_read(fd[i], now)) return;
 
-    LV_LOG_USER("Paddle: events lost, %d let go, %d pressed meanwhile left alone", released, missed);
+    /* EVIOCGKEY also supplies presses that never reached the reader.  Reconcile
+     * only mapped paddle codes; fd_sync remains an accurate snapshot of every
+     * key for the next SYN_DROPPED report. */
+    for (size_t n = 0; n < EVDEV_SYNC_LONGS; n++) {
+        unsigned long new_down = now[n];
+        for (size_t b = 0; b < 8 * sizeof(long); b++) {
+            if (n * 8 * sizeof(long) + b >= KEY_CNT) break;
+            uint16_t code = (uint16_t)(n * 8 * sizeof(long) + b);
+            unsigned long bit = 1UL << b;
+            bool actual = new_down & bit;
+            bool tracked = fd_sync[i].down[n] & bit;
+            int side = paddle_side(fd_src[i], code, param_i_get(cfg_paddle_map[fd_src[i]]),
+                                   param_i_get(cfg_paddle_swap));
+
+            if (side && actual != tracked) got(fd_src[i], code, actual);
+        }
+    }
+    memcpy(fd_sync[i].down, now, sizeof(fd_sync[i].down));
 }
 
 /* Reads the paddle until the deadline; with none, until something comes (a held paddle looks
  * again soon: it may be waiting for a CW message it stopped) */
 static void wait_until(const struct timespec *deadline) {
     for (;;) {
-        struct timespec t = {0, left || right || keyed ? 20000000L : 500000000L};   /* keyed: a mode change soon */
+        struct timespec t = {0, raw_left != left || raw_right != right
+                                     ? 5000000L
+                                     : left || right || keyed ? 20000000L : 500000000L};
         struct pollfd   p[FD_N];
+        struct timespec now;
+
+        paddle_debounce();
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (timespec_reached(&reconcile_next)) {
+            for (int i = 0; i < FD_KBD2 + 1; i++) {
+                if (fd[i] >= 0) reconcile_evdev(i);
+            }
+            reconcile_next = now;
+            reconcile_next.tv_nsec += PADDLE_PRESS_DEBOUNCE_MS * 2000000L;
+            if (reconcile_next.tv_nsec >= 1000000000L) {
+                reconcile_next.tv_sec++;
+                reconcile_next.tv_nsec -= 1000000000L;
+            }
+        }
 
         for (int i = 0; i < FD_N; i++) {
             int n = atomic_exchange(&new_fd[i], FD_NONE);
@@ -459,7 +574,7 @@ static void wait_until(const struct timespec *deadline) {
                     evdev_sync_use_t use = evdev_sync_event(&fd_sync[i], &in);
 
                     if (use == EVDEV_SYNC_READ) {
-                        resync(i);
+                        reconcile_evdev(i);
                     } else if (use == EVDEV_SYNC_TAKE && in.type == EV_KEY && in.value != 2) {
                         got(fd_src[i], in.code, in.value);   /* 2: auto-repeat */
                     }
@@ -467,6 +582,7 @@ static void wait_until(const struct timespec *deadline) {
             }
         }
         if (fd[FD_SER] >= 0) ser_read();
+        paddle_debounce();
         if (!deadline) return;
     }
 }
@@ -493,7 +609,7 @@ static void * keyer_thread(void *arg) {
         if (atomic_load(&halt)) {
             key(false);
             smartcw_drop(&sc);
-            while (left || right || sc.held) {
+            while (raw_left || raw_right || left || right || sc.held) {
                 wait_until(NULL);
             }
             atomic_store(&halt, false);
