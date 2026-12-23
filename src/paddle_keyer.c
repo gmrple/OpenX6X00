@@ -25,8 +25,19 @@ static bool other_held(const iambic_t *k, bool dit, bool dah) {
 }
 
 void iambic_paddles(iambic_t *k, bool dit, bool dah) {
-    bool o = other_held(k, dit, dah);
+    bool dit_rise = dit && !k->dit_down;
+    bool dah_rise = dah && !k->dah_down;
+    bool o        = other_held(k, dit, dah);
 
+    if (k->first == PADDLE_NONE) {
+        if (dit_rise) {
+            k->first = PADDLE_DIT;
+        } else if (dah_rise) {
+            k->first = PADDLE_DAH;
+        }
+    }
+    k->dit_down = dit;
+    k->dah_down = dah;
     if (!o) {
         k->other_on = false;    /* let go: pressed again, it is a press of its own */
     }
@@ -55,9 +66,13 @@ paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
     if (!k->mode_b && k->squeeze && !dit && !dah && !k->kept) {
         k->dit_mem = k->dah_mem = false;
     }
-    if (k->dit_mem || k->dah_mem) {
+    if (k->dit_mem && k->dah_mem) {
+        next = k->first == PADDLE_DAH ? PADDLE_DAH : PADDLE_DIT;
+    } else if (k->dit_mem || k->dah_mem) {
         next = k->dit_mem ? PADDLE_DIT : PADDLE_DAH;
-    } else if (dit) {   /* a squeeze from idle starts with a dit */
+    } else if (dit && dah && k->first != PADDLE_NONE) {
+        next = k->first;
+    } else if (dit) {   /* a simultaneous squeeze with no recorded edge starts with a dit */
         next = PADDLE_DIT;
     } else if (dah) {
         next = PADDLE_DAH;
@@ -65,6 +80,7 @@ paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
         next = PADDLE_NONE;
     }
     k->dit_mem = k->dah_mem = k->squeeze = k->kept = false;
+    k->first   = PADDLE_NONE;
     k->last     = next;
     k->other_on = other_held(k, dit, dah);
     iambic_paddles(k, dit, dah);   /* still squeezed as the new element starts */
@@ -508,7 +524,14 @@ static void * keyer_thread(void *arg) {
             continue;
         }
         key(false);       /* SmartCW's element ended */
-        k = (iambic_t){.mode_b = param_i_get(cfg_iambic_mode) == radio_iambic_b};
+        {
+            paddle_el_t first = k.first;
+
+            k = (iambic_t){.mode_b = param_i_get(cfg_iambic_mode) == radio_iambic_b,
+                           .dit_down = dit(),
+                           .dah_down = dah(),
+                           .first = first};
+        }
         clock_gettime(CLOCK_MONOTONIC, &t);
         sending = true;
         while (!atomic_load(&halt) && (el = iambic_next(&k, dit(), dah())) != PADDLE_NONE) {
