@@ -438,21 +438,27 @@ static void learn(void) {
 }
 
 static void paddles(void) {
-    long el;
+    long el, start, delay;
+    bool started;
 
     printf("Paddle notes, the keyer here at 20 WPM (60 ms a dit)\n");
+    start = now_ms();
     on(67);
-    el = next_element(400);
+    started = key_within(true, 100);
+    delay = now_ms() - start;
+    check(started && delay >= 10 && delay <= 80, "67 on: quarter-dit output delay (%ld ms)", delay);
+    start = now_ms();
+    el = key_within(false, 400) ? now_ms() - start : -1;
     check(el >= 40 && el <= 90, "67 held: dits (%ld ms)", el);
     off(67);
     check(key_within(false, 200) && key_stays(false, 200), "67 let go: the keyer stops");
     on(67);
-    check(key_within(true, 100), "dit press: starts immediately");
+    check(key_within(true, 100), "dit press: starts after its quarter-dit window");
     on(68);
     sleep_ms(5);
     off(68);
     off(67);
-    check(key_within(false, 200) && key_stays(false, 150), "sub-half-dit opposite-paddle bounce is ignored");
+    check(key_within(false, 200) && key_stays(false, 150), "sub-quarter-dit opposite-paddle bounce is ignored");
     on(68);
     el = next_element(400);
     check(el >= 150 && el <= 220, "68 held: dahs (%ld ms)", el);

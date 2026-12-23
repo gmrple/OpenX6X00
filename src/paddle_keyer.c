@@ -250,8 +250,10 @@ typedef struct {
 } paddle_pending_t;
 static paddle_pending_t pending_paddle[2];
 static unsigned long long paddle_order;
+static struct timespec sequence_epoch;
+static bool sequence_epoch_valid;
 static bool          keyed;
-static bool          sending;         /* the keyer here is on an element or its space */
+static bool          sending;         /* a paddle sequence, including its detection windows, is in progress */
 static iambic_t      k;
 static bool          midi_sc;         /* the MIDI port is SmartCW's */
 static atomic_bool   midi_sc_shown;   /* the same, for the PADDLE card */
@@ -337,17 +339,27 @@ static void press(int side, bool on) {
     clock_gettime(CLOCK_MONOTONIC, &pending->at);
     pending->order = ++paddle_order;
 
-    if (on && !sending && !stable_left && !stable_right) {
-        pending->pending = false;
-        commit_paddle(side, true);     /* start the first element on the first press */
-    } else if (!paddle_keyer_active() || param_i_get(cfg_key_mode) == radio_key_manual || atomic_load(&halt)) {
+    if (!paddle_keyer_active() || param_i_get(cfg_key_mode) == radio_key_manual || atomic_load(&halt)) {
         pending->pending = false;
         commit_paddle(side, on);
-    } else if (on == (side == 1 ? stable_left : stable_right)) {
-        pending->pending = false;      /* a bounce back to the stable state */
     } else {
-        pending->pending = true;
-        pending->on      = on;
+        if (on && k.first == PADDLE_NONE) {
+            bool auto_right = param_i_get(cfg_key_mode) == radio_key_auto_right;
+
+            k.first = side == 1 ? (auto_right ? PADDLE_DAH : PADDLE_DIT)
+                                : (auto_right ? PADDLE_DIT : PADDLE_DAH);
+        }
+        if (on && !sending && !stable_left && !stable_right &&
+            !pending_paddle[0].pending && !pending_paddle[1].pending) {
+            sequence_epoch = pending->at;
+            sequence_epoch_valid = true;
+        }
+        if (on == (side == 1 ? stable_left : stable_right)) {
+            pending->pending = false;  /* a bounce back to the stable state */
+        } else {
+            pending->pending = true;
+            pending->on      = on;
+        }
     }
 }
 
@@ -362,9 +374,9 @@ static void got(paddle_src_t src, int code, bool on) {
     press(paddle_side(src, code, param_i_get(cfg_paddle_map[src]), param_i_get(cfg_paddle_swap)), on);
 }
 
-/* SmartCW's note on would be keyed late or into another source's keying: the keyer here on an element or its
- * space, another straight key down (KEY Manual), the SWR protection, not CW, or a CW message on the air (which a
- * USB paddle does not stop, so neither does SmartCW). The first source keeps the key: two at once would make
+/* SmartCW's note on would be keyed late or into another source's keying: the keyer here on an element, space or its
+ * detection window, another straight key down (KEY Manual), the SWR protection, not CW, or a CW message on the air
+ * (which a USB paddle does not stop, so neither does SmartCW). The first source keeps the key: two at once would make
  * neither's characters, and an element of SmartCW's that came in during another's is dropped whole */
 static bool smartcw_busy(void) {
     return sending || (keyed && !smartcw_down(&sc)) || atomic_load(&halt) || !paddle_keyer_active() ||
@@ -406,6 +418,7 @@ static void fd_close(int i) {
     fd[i] = -1;
     left = right = stable_left = stable_right = false;
     pending_paddle[0].pending = pending_paddle[1].pending = false;
+    sequence_epoch_valid = false;
     k = (iambic_t){0};
     fd_sync[i] = (evdev_sync_t){0};
     if (i == FD_MIDI) {   /* SmartCW unplugged: its key goes up as the thread looks next, at once */
@@ -543,34 +556,18 @@ static struct timespec time_plus(struct timespec t, long nsec) {
     return t;
 }
 
-static bool time_after(const struct timespec *a, const struct timespec *b) {
-    return a->tv_sec > b->tv_sec || (a->tv_sec == b->tv_sec && a->tv_nsec > b->tv_nsec);
-}
+static void wait_paddle_window(const struct timespec *expected, long window_nsec) {
+    struct timespec deadline = time_plus(*expected, window_nsec);
 
-static void wait_paddle_check(const struct timespec *epoch, long mark_nsec, long dit_nsec) {
-    long          half = (dit_nsec + 1) / 2;
-    struct timespec base = time_plus(*epoch, mark_nsec + half);
-
+    wait_until(&deadline);
     for (;;) {
-        struct timespec check = base, now;
-
-        for (int i = 0; i < 2; i++) {
-            if (pending_paddle[i].pending) {
-                struct timespec settled = time_plus(pending_paddle[i].at, half);
-
-                if (time_after(&settled, &check)) check = settled;
-            }
-        }
-        wait_until(&check);
-        clock_gettime(CLOCK_MONOTONIC, &now);
-
         int first = -1;
-        for (int i = 0; i < 2; i++) {
-            if (!pending_paddle[i].pending) continue;
-            struct timespec settled = time_plus(pending_paddle[i].at, half);
 
-            if (time_after(&settled, &now)) continue;
-            if (first < 0 || pending_paddle[i].order < pending_paddle[first].order) first = i;
+        for (int i = 0; i < 2; i++) {
+            if (pending_paddle[i].pending &&
+                (first < 0 || pending_paddle[i].order < pending_paddle[first].order)) {
+                first = i;
+            }
         }
         if (first < 0) return;
 
@@ -590,6 +587,11 @@ static void * keyer_thread(void *arg) {
         if (!paddle_keyer_active() || cw_encoder_state() != CW_ENCODER_IDLE) {
             smartcw_drop(&sc);   /* the rest of an element of SmartCW's is not keyed when CW comes back */
             key(false);   /* a message on air: the press stopped it (keyboard.c), the paddle goes after */
+            sequence_epoch_valid = false;
+            pending_paddle[0].pending = pending_paddle[1].pending = false;
+            stable_left = left;
+            stable_right = right;
+            k = (iambic_t){.dit_down = dit(), .dah_down = dah()};
             continue;
         }
         if (atomic_load(&halt)) {
@@ -600,16 +602,23 @@ static void * keyer_thread(void *arg) {
             }
             stable_left = stable_right = false;
             pending_paddle[0].pending = pending_paddle[1].pending = false;
+            sequence_epoch_valid = false;
             k = (iambic_t){0};
             atomic_store(&halt, false);
             continue;
         }
         if (smartcw_down(&sc)) {
             key(true);    /* SmartCW keys: the paddles here wait until it is up */
+            sequence_epoch_valid = false;
             continue;
         }
         if (param_i_get(cfg_key_mode) == radio_key_manual) {
             key(left);    /* a straight key */
+            sequence_epoch_valid = false;
+            pending_paddle[0].pending = pending_paddle[1].pending = false;
+            stable_left = left;
+            stable_right = right;
+            k = (iambic_t){.dit_down = dit(), .dah_down = dah()};
             continue;
         }
         key(false);       /* SmartCW's element ended */
@@ -621,23 +630,37 @@ static void * keyer_thread(void *arg) {
                            .dah_down = dah(),
                            .first = first};
         }
-        clock_gettime(CLOCK_MONOTONIC, &t);
+        if (!sequence_epoch_valid) {
+            bool pending_down = (pending_paddle[0].pending && pending_paddle[0].on) ||
+                                (pending_paddle[1].pending && pending_paddle[1].on);
+
+            if (!stable_left && !stable_right && !pending_down) continue;
+            clock_gettime(CLOCK_MONOTONIC, &sequence_epoch);
+            sequence_epoch_valid = true;
+        }
+        struct timespec expected = sequence_epoch;
         sending = true;
-        el = iambic_next(&k, dit(), dah());
-        while (!atomic_load(&halt) && el != PADDLE_NONE) {
+        while (!atomic_load(&halt)) {
             long dit_nsec = 1200000000L / param_i_get(cfg_key_speed);
+            long window_nsec = (dit_nsec + 3) / 4;
+
+            wait_paddle_window(&expected, window_nsec);
+            if (atomic_load(&halt) || !paddle_keyer_active() || cw_encoder_state() != CW_ENCODER_IDLE) {
+                sequence_epoch_valid = false;
+                break;
+            }
+            el = iambic_next(&k, dit(), dah());
+            if (el == PADDLE_NONE) {
+                sequence_epoch_valid = false;
+                break;
+            }
             long mark_nsec = el == PADDLE_DIT ? dit_nsec : (long)(dit_nsec * param_f_get(cfg_key_ratio));
 
-            clock_gettime(CLOCK_MONOTONIC, &t);   /* each element's own rising edge is its epoch */
             key(true);
+            clock_gettime(CLOCK_MONOTONIC, &t);
             wait_nsec(&t, mark_nsec);
             key(false);
-            wait_paddle_check(&t, mark_nsec, dit_nsec);
-            if (atomic_load(&halt)) break;
-            el = iambic_next(&k, dit(), dah());
-            if (el == PADDLE_NONE) break;         /* a half-dit of quiet input ends this run */
-            struct timespec gap_end = time_plus(t, mark_nsec + dit_nsec);
-            wait_until(&gap_end);                 /* check at half a dit, retain the full Morse gap */
+            expected = time_plus(expected, mark_nsec + dit_nsec);
         }
         sending = false;
     }

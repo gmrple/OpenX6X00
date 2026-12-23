@@ -6,8 +6,9 @@
 #   LVGL in stub_include) on a pseudo-terminal as SmartCW's MIDI port, found by its USB IDs in a sysfs tree of the
 #   test's: a keyboard there at boot (no settings read before the first scan, its keys the keyer's after it), the key
 #   with SmartCW's notes in each KEY mode, out of CW, during a CW message, with Learn, the paddle notes through the
-#   keyer here (Swap), two sources at once, the SWR protection, unplugged, and another MIDI device by the MIDI map as
-#   before; the keyboard's events lost (SYN_DROPPED) with a paddle's release among them, the keys read back
+#   keyer here (Swap, quarter-dit detection and bounce), two sources at once, the SWR protection, unplugged, and
+#   another MIDI device by the MIDI map as before; the keyboard's events lost (SYN_DROPPED) with a paddle's release
+#   among them, the keys read back
 #   (src/evdev_sync.c, EVIOCGKEY the test's by --wrap=ioctl). Real time: each case waits for the key with a margin.
 # - smartcw_proxy_test.py: SmartCW's page on its own port (webserver smartcw.py) against a stand-in SmartCW on
 #   127.0.0.1, the interface it is held to given by the test, and once held to lo by the real SO_BINDTODEVICE: the
