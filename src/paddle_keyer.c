@@ -371,6 +371,7 @@ static void fd_close(int i) {
 
 static void ser_read(void) {
     int m;
+    if (fd[FD_SER] < 0) return;   /* not open */
 
     if (ioctl(fd[FD_SER], TIOCMGET, &m) < 0) {   /* unplugged */
         fd_close(FD_SER);
@@ -566,7 +567,7 @@ static void * keyer_thread(void *arg) {
         clock_gettime(CLOCK_MONOTONIC, &t);
         sending = true;
         while (!atomic_load(&halt) && (el = iambic_next(&k, dit(), dah())) != PADDLE_NONE) {
-            long dit_nsec = 1200000000L / param_i_get(cfg_key_speed);
+            long dit_nsec = 1000000000L / param_i_get(cfg_key_speed); // 1.2 seconds / key speed in words per minute
 
             key(true);
             wait_nsec(&t, el == PADDLE_DIT ? dit_nsec : (long)(dit_nsec * param_f_get(cfg_key_ratio)));
