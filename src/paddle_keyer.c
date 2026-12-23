@@ -9,7 +9,7 @@
  *  its keyed notes key the radio as they come, its paddle notes go to the keyer here.
  */
 
-#define _GNU_SOURCE   /* ppoll */
+#define _GNU_SOURCE   /* epoll and timerfd */
 
 #include "paddle_keyer.h"
 
@@ -190,16 +190,19 @@ bool smartcw_down(const smartcw_key_t *s) {
 
 #include "lvgl/lvgl.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
-#include <poll.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>   /* major, minor */
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -218,6 +221,8 @@ static atomic_uint open_bits;   /* 1 << FD_* open */
 static atomic_bool halt;        /* paddle_keyer_stop() */
 static atomic_bool learning;
 static atomic_int  learned = -1;
+static int           epfd = -1;
+static int           timer_fd = -1;
 static int           fd[FD_N] = {-1, -1, -1, -1, -1};
 static dev_t         fd_rdev[FD_N];   /* what the scan handed over: a new one (unplugged and back) opens again */
 static ino_t         fd_ino[FD_N];
@@ -349,7 +354,10 @@ static bool smartcw_fd(int n) {
 }
 
 static void fd_close(int i) {
-    if (fd[i] >= 0) close(fd[i]);
+    if (fd[i] >= 0) {
+        epoll_ctl(epfd, EPOLL_CTL_DEL, fd[i], NULL);
+        close(fd[i]);
+    }
     fd[i] = -1;
     left  = right = false;
     fd_sync[i] = (evdev_sync_t){0};
@@ -396,8 +404,8 @@ static void resync(int i) {
  * again soon: it may be waiting for a CW message it stopped) */
 static void wait_until(const struct timespec *deadline) {
     for (;;) {
-        struct timespec t = {0, left || right || keyed ? 20000000L : 500000000L};   /* keyed: a mode change soon */
-        struct pollfd   p[FD_N];
+        struct timespec     t = {0, left || right || keyed ? 20000000L : 500000000L};   /* keyed: a mode change soon */
+        struct epoll_event  events[FD_N + 1];
 
         for (int i = 0; i < FD_N; i++) {
             int n = atomic_exchange(&new_fd[i], FD_NONE);
@@ -406,14 +414,21 @@ static void wait_until(const struct timespec *deadline) {
                 fd_close(i);
                 if (n >= 0) {
                     fd[i] = n;
-                    atomic_fetch_or(&open_bits, 1u << i);
-                }
-                if (i == FD_MIDI && n >= 0 && (midi_sc = smartcw_fd(n))) {
-                    atomic_store(&midi_sc_shown, true);
-                    LV_LOG_USER("Paddle: the MIDI port is SmartCW's");
+                    struct epoll_event event = {.events = i == FD_SER ? 0 : EPOLLIN, .data.fd = i};
+
+                    if (epoll_ctl(epfd, EPOLL_CTL_ADD, n, &event) < 0) {
+                        LV_LOG_USER("Paddle: epoll add failed: %s", strerror(errno));
+                        fd_close(i);
+                    } else {
+                        atomic_fetch_or(&open_bits, 1u << i);
+                        if (i == FD_MIDI && (midi_sc = smartcw_fd(n))) {
+                            atomic_store(&midi_sc_shown, true);
+                            LV_LOG_USER("Paddle: the MIDI port is SmartCW's");
+                        }
+                        if (i == FD_SER && ioctl(n, TIOCMGET, &ser_last) < 0) ser_last = 0;
+                    }
                 }
                 midi = (paddle_midi_t){0};
-                if (i == FD_SER && n >= 0 && ioctl(n, TIOCMGET, &ser_last) < 0) ser_last = 0;
             }
         }
         if (deadline) {
@@ -426,25 +441,43 @@ static void wait_until(const struct timespec *deadline) {
                 t.tv_sec--;
                 t.tv_nsec += 1000000000L;
             }
-            if (t.tv_sec < 0) return;
+            if (t.tv_sec < 0 || (t.tv_sec == 0 && t.tv_nsec == 0)) return;
         }
         /* ponytail: the modem lines are polled every 2 ms; a TIOCMIWAIT thread if it ever matters */
         if (fd[FD_SER] >= 0 && (t.tv_sec > 0 || t.tv_nsec > 2000000L)) {
             t.tv_sec  = 0;
             t.tv_nsec = 2000000L;
         }
-        for (int i = 0; i < FD_N; i++) {   /* -1: left out; the serial data is not read, only a hangup */
-            p[i] = (struct pollfd){fd[i], i == FD_SER ? 0 : POLLIN, 0};
+        struct itimerspec timer = {.it_value = t};
+
+        if (timerfd_settime(timer_fd, 0, &timer, NULL) < 0) {
+            LV_LOG_USER("Paddle: timer set failed: %s", strerror(errno));
+            return;
         }
-        if (ppoll(p, FD_N, &t, NULL) > 0) {
-            for (int i = 0; i < FD_N; i++) {
+        int ready = epoll_wait(epfd, events, FD_N + 1, -1);
+
+        if (ready < 0 && errno != EINTR) {
+            LV_LOG_USER("Paddle: epoll wait failed: %s", strerror(errno));
+        } else {
+            for (int e = 0; e < ready; e++) {
+                int i = events[e].data.fd;
+
+                if (i == -1) {
+                    uint64_t expirations;
+
+                    if (read(timer_fd, &expirations, sizeof(expirations)) < 0 && errno != EAGAIN && errno != EINTR) {
+                        LV_LOG_USER("Paddle: timer read failed: %s", strerror(errno));
+                    }
+                    continue;
+                }
+                if (i < 0 || i >= FD_N) continue;
                 struct input_event in;
                 unsigned char      buf[64];
                 ssize_t            n;
                 int                note;
                 bool               on;
 
-                if (p[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {   /* the device is gone */
+                if (events[e].events & (EPOLLERR | EPOLLHUP)) {   /* the device is gone */
                     fd_close(i);
                 }
                 if (i == FD_MIDI) {
@@ -480,6 +513,27 @@ static void wait_nsec(struct timespec *t, long nsec) {
 
 static void * keyer_thread(void *arg) {
     (void)arg;
+    epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (epfd < 0) {
+        LV_LOG_USER("Paddle: epoll create failed: %s", strerror(errno));
+        return NULL;
+    }
+    timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (timer_fd < 0) {
+        LV_LOG_USER("Paddle: timer create failed: %s", strerror(errno));
+        close(epfd);
+        epfd = -1;
+        return NULL;
+    }
+    struct epoll_event timer_event = {.events = EPOLLIN, .data.fd = -1};
+
+    if (epoll_ctl(epfd, EPOLL_CTL_ADD, timer_fd, &timer_event) < 0) {
+        LV_LOG_USER("Paddle: timer epoll add failed: %s", strerror(errno));
+        close(timer_fd);
+        close(epfd);
+        timer_fd = epfd = -1;
+        return NULL;
+    }
     for (;;) {
         struct timespec t;
         paddle_el_t     el;
@@ -562,9 +616,11 @@ void paddle_keyer_open(const char *path) {
     hand_over(FD_KBD, path ? open(path, O_RDONLY | O_NONBLOCK) : FD_CLOSE);
 }
 
-/* The device is the one slot i has open */
+/* The device is active or queued for this slot */
 static bool is_open(int i, const struct stat *st) {
-    return (atomic_load(&open_bits) & 1u << i) && st->st_rdev == fd_rdev[i] && st->st_ino == fd_ino[i];
+    /* A scan may run again before the thread installs its queued descriptor; don't reopen it. */
+    return st->st_rdev == fd_rdev[i] && st->st_ino == fd_ino[i] &&
+           ((atomic_load(&open_bits) & (1u << i)) || atomic_load(&new_fd[i]) >= 0);
 }
 
 #define BITS(max) ((max) / (8 * sizeof(long)) + 1)
