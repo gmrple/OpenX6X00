@@ -242,6 +242,14 @@ static char          ser_name[32];
 static int           ser_last;        /* modem lines as last read */
 static paddle_midi_t midi;
 static bool          left, right;     /* the paddles held */
+static bool          stable_left, stable_right;
+typedef struct {
+    bool          pending, on;
+    struct timespec at;
+    unsigned long long order;
+} paddle_pending_t;
+static paddle_pending_t pending_paddle[2];
+static unsigned long long paddle_order;
 static bool          keyed;
 static bool          sending;         /* the keyer here is on an element or its space */
 static iambic_t      k;
@@ -288,11 +296,11 @@ unsigned paddle_keyer_sources(const char **tty) {
 }
 
 static bool dit(void) {
-    return param_i_get(cfg_key_mode) == radio_key_auto_right ? right : left;
+    return param_i_get(cfg_key_mode) == radio_key_auto_right ? stable_right : stable_left;
 }
 
 static bool dah(void) {
-    return param_i_get(cfg_key_mode) == radio_key_auto_right ? left : right;
+    return param_i_get(cfg_key_mode) == radio_key_auto_right ? stable_left : stable_right;
 }
 
 static void key(bool on) {
@@ -302,16 +310,45 @@ static void key(bool on) {
     }
 }
 
+static void commit_paddle(int side, bool on) {
+    bool *held = side == 1 ? &stable_left : &stable_right;
+
+    if (*held == on) return;
+    *held = on;
+    iambic_paddles(&k, dit(), dah());
+}
+
 /* A paddle pressed or let go: 1 left, 2 right, 0 none */
 static void press(int side, bool on) {
+    bool              *raw;
+    paddle_pending_t  *pending;
+
     if (side == 1) {
-        left = on;
+        raw     = &left;
+        pending = &pending_paddle[0];
     } else if (side == 2) {
-        right = on;
+        raw     = &right;
+        pending = &pending_paddle[1];
     } else {
         return;
     }
-    iambic_paddles(&k, dit(), dah());
+    if (*raw == on) return;
+    *raw = on;
+    clock_gettime(CLOCK_MONOTONIC, &pending->at);
+    pending->order = ++paddle_order;
+
+    if (on && !sending && !stable_left && !stable_right) {
+        pending->pending = false;
+        commit_paddle(side, true);     /* start the first element on the first press */
+    } else if (!paddle_keyer_active() || param_i_get(cfg_key_mode) == radio_key_manual || atomic_load(&halt)) {
+        pending->pending = false;
+        commit_paddle(side, on);
+    } else if (on == (side == 1 ? stable_left : stable_right)) {
+        pending->pending = false;      /* a bounce back to the stable state */
+    } else {
+        pending->pending = true;
+        pending->on      = on;
+    }
 }
 
 /* A press or release from a source: a paddle, or with Learn on what was pressed */
@@ -367,7 +404,9 @@ static bool smartcw_fd(int n) {
 static void fd_close(int i) {
     if (fd[i] >= 0) close(fd[i]);
     fd[i] = -1;
-    left  = right = false;
+    left = right = stable_left = stable_right = false;
+    pending_paddle[0].pending = pending_paddle[1].pending = false;
+    k = (iambic_t){0};
     fd_sync[i] = (evdev_sync_t){0};
     if (i == FD_MIDI) {   /* SmartCW unplugged: its key goes up as the thread looks next, at once */
         sc      = (smartcw_key_t){0};
@@ -494,6 +533,53 @@ static void wait_nsec(struct timespec *t, long nsec) {
     wait_until(t);
 }
 
+static struct timespec time_plus(struct timespec t, long nsec) {
+    t.tv_sec += nsec / 1000000000L;
+    t.tv_nsec += nsec % 1000000000L;
+    if (t.tv_nsec >= 1000000000L) {
+        t.tv_sec++;
+        t.tv_nsec -= 1000000000L;
+    }
+    return t;
+}
+
+static bool time_after(const struct timespec *a, const struct timespec *b) {
+    return a->tv_sec > b->tv_sec || (a->tv_sec == b->tv_sec && a->tv_nsec > b->tv_nsec);
+}
+
+static void wait_paddle_check(const struct timespec *epoch, long mark_nsec, long dit_nsec) {
+    long          half = (dit_nsec + 1) / 2;
+    struct timespec base = time_plus(*epoch, mark_nsec + half);
+
+    for (;;) {
+        struct timespec check = base, now;
+
+        for (int i = 0; i < 2; i++) {
+            if (pending_paddle[i].pending) {
+                struct timespec settled = time_plus(pending_paddle[i].at, half);
+
+                if (time_after(&settled, &check)) check = settled;
+            }
+        }
+        wait_until(&check);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+
+        int first = -1;
+        for (int i = 0; i < 2; i++) {
+            if (!pending_paddle[i].pending) continue;
+            struct timespec settled = time_plus(pending_paddle[i].at, half);
+
+            if (time_after(&settled, &now)) continue;
+            if (first < 0 || pending_paddle[i].order < pending_paddle[first].order) first = i;
+        }
+        if (first < 0) return;
+
+        paddle_pending_t event = pending_paddle[first];
+        pending_paddle[first].pending = false;
+        commit_paddle(first + 1, event.on);
+    }
+}
+
 static void * keyer_thread(void *arg) {
     (void)arg;
     for (;;) {
@@ -512,6 +598,9 @@ static void * keyer_thread(void *arg) {
             while (left || right || sc.held) {
                 wait_until(NULL);
             }
+            stable_left = stable_right = false;
+            pending_paddle[0].pending = pending_paddle[1].pending = false;
+            k = (iambic_t){0};
             atomic_store(&halt, false);
             continue;
         }
@@ -534,13 +623,21 @@ static void * keyer_thread(void *arg) {
         }
         clock_gettime(CLOCK_MONOTONIC, &t);
         sending = true;
-        while (!atomic_load(&halt) && (el = iambic_next(&k, dit(), dah())) != PADDLE_NONE) {
+        el = iambic_next(&k, dit(), dah());
+        while (!atomic_load(&halt) && el != PADDLE_NONE) {
             long dit_nsec = 1200000000L / param_i_get(cfg_key_speed);
+            long mark_nsec = el == PADDLE_DIT ? dit_nsec : (long)(dit_nsec * param_f_get(cfg_key_ratio));
 
+            clock_gettime(CLOCK_MONOTONIC, &t);   /* each element's own rising edge is its epoch */
             key(true);
-            wait_nsec(&t, el == PADDLE_DIT ? dit_nsec : (long)(dit_nsec * param_f_get(cfg_key_ratio)));
+            wait_nsec(&t, mark_nsec);
             key(false);
-            wait_nsec(&t, dit_nsec);
+            wait_paddle_check(&t, mark_nsec, dit_nsec);
+            if (atomic_load(&halt)) break;
+            el = iambic_next(&k, dit(), dah());
+            if (el == PADDLE_NONE) break;         /* a half-dit of quiet input ends this run */
+            struct timespec gap_end = time_plus(t, mark_nsec + dit_nsec);
+            wait_until(&gap_end);                 /* check at half a dit, retain the full Morse gap */
         }
         sending = false;
     }

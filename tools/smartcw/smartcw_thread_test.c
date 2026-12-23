@@ -446,6 +446,13 @@ static void paddles(void) {
     check(el >= 40 && el <= 90, "67 held: dits (%ld ms)", el);
     off(67);
     check(key_within(false, 200) && key_stays(false, 200), "67 let go: the keyer stops");
+    on(67);
+    check(key_within(true, 100), "dit press: starts immediately");
+    on(68);
+    sleep_ms(5);
+    off(68);
+    off(67);
+    check(key_within(false, 200) && key_stays(false, 150), "sub-half-dit opposite-paddle bounce is ignored");
     on(68);
     el = next_element(400);
     check(el >= 150 && el <= 220, "68 held: dahs (%ld ms)", el);
