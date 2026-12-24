@@ -416,9 +416,8 @@ static void wait_until(const struct timespec *deadline) {
                 if (i == FD_SER && n >= 0 && ioctl(n, TIOCMGET, &ser_last) < 0) ser_last = 0;
             }
         }
-        if (deadline) {
+        if (deadline != NULL) {
             struct timespec now;
-
             clock_gettime(CLOCK_MONOTONIC, &now);
             t.tv_sec  = deadline->tv_sec - now.tv_sec;
             t.tv_nsec = deadline->tv_nsec - now.tv_nsec;
@@ -485,37 +484,20 @@ static void * keyer_thread(void *arg) {
         paddle_el_t     el;
 
         wait_until(NULL);
-        if (!paddle_keyer_active() || cw_encoder_state() != CW_ENCODER_IDLE) {
-            smartcw_drop(&sc);   /* the rest of an element of SmartCW's is not keyed when CW comes back */
-            key(false);   /* a message on air: the press stopped it (keyboard.c), the paddle goes after */
-            continue;
-        }
-        if (atomic_load(&halt)) {
-            key(false);
-            smartcw_drop(&sc);
-            while (left || right || sc.held) {
-                wait_until(NULL);
-            }
-            atomic_store(&halt, false);
-            continue;
-        }
-        if (smartcw_down(&sc)) {
-            key(true);    /* SmartCW keys: the paddles here wait until it is up */
-            continue;
-        }
-        if (param_i_get(cfg_key_mode) == radio_key_manual) {
-            key(left);    /* a straight key */
-            continue;
-        }
         key(false);       /* SmartCW's element ended */
         k = (iambic_t){.mode_b = param_i_get(cfg_iambic_mode) == radio_iambic_b};
         clock_gettime(CLOCK_MONOTONIC, &t);
         sending = true;
         while (!atomic_load(&halt) && (el = iambic_next(&k, dit(), dah())) != PADDLE_NONE) {
             long dit_nsec = 1200000000L / param_i_get(cfg_key_speed);
+            long dah_nsec = (long)(dit_nsec * param_f_get(cfg_key_ratio));
+            struct timespec target = t;
 
+            /* fixme: rollover will happen here and I'm not handling it yet */
+            target.tv_nsec += el == PADDLE_DIT ? dit_nsec : dah_nsec;
             key(true);
-            wait_nsec(&t, el == PADDLE_DIT ? dit_nsec : (long)(dit_nsec * param_f_get(cfg_key_ratio)));
+            /* we're implementing a paddle element, at this point we don't want to block for new input */
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, NULL);
             key(false);
             wait_nsec(&t, dit_nsec);
         }
