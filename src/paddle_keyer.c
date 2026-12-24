@@ -494,12 +494,9 @@ static void * keyer_thread(void *arg) {
             long dit_nsec = 1200000000L / param_i_get(cfg_key_speed);
             long dah_nsec = (long)(dit_nsec * param_f_get(cfg_key_ratio));
             struct timespec target = t;
-
-            /* fixme: rollover will happen here and I'm not handling it yet */
-            target.tv_nsec += el == PADDLE_DIT ? dit_nsec : dah_nsec;
+            
             key(true);
-            /* we're implementing a paddle element, at this point we don't want to block for new input */
-            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, NULL);
+            wait_nsec(&t, el == PADDLE_DIT ? dit_nsec : (long)(dit_nsec * param_f_get(cfg_key_ratio)));
             key(false);
             wait_nsec(&t, dit_nsec);
         }
