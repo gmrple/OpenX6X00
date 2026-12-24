@@ -246,6 +246,35 @@ static void usb_ids(const char *root) {
           "paddle_smartcw: 1209 with ff42 or ff43 only");
 }
 
+static void iambic_sequences(void) {
+    iambic_t k = {0};
+
+    printf("Iambic squeeze endings\n");
+
+    /* C: -.-. can end on dit or dah; K: -. -, likewise. */
+    k = (iambic_t){.mode_b = false};
+    check(iambic_next(&k, false, true) == PADDLE_DAH, "C starts on dah");
+    check(iambic_next(&k, true, true) == PADDLE_DIT, "C alternates to dit");
+    check(iambic_next(&k, true, true) == PADDLE_DAH, "C alternates to dah");
+    check(iambic_next(&k, true, true) == PADDLE_DIT, "C reaches its final dit");
+    check(iambic_next(&k, false, false) == PADDLE_NONE, "C released cleanly stops");
+
+    k = (iambic_t){.mode_b = false};
+    check(iambic_next(&k, false, true) == PADDLE_DAH, "K starts on dah");
+    check(iambic_next(&k, true, true) == PADDLE_DIT, "K alternates to dit");
+    check(iambic_next(&k, false, true) == PADDLE_DAH, "K ends on a held dah");
+
+    k = (iambic_t){.mode_b = false};
+    check(iambic_next(&k, false, true) == PADDLE_DAH, "K starts on dah");
+    check(iambic_next(&k, true, true) == PADDLE_DIT, "K alternates to dit");
+    check(iambic_next(&k, true, false) == PADDLE_DIT, "K ends on a held dit");
+
+    k = (iambic_t){.mode_b = true};
+    check(iambic_next(&k, true, true) == PADDLE_DIT, "Mode B squeeze starts with dit");
+    check(iambic_next(&k, false, false) == PADDLE_DAH, "Mode B finishes the squeezed dah");
+    check(iambic_next(&k, false, false) == PADDLE_NONE, "Mode B stops after the finish");
+}
+
 int main(int argc, char **argv) {
     char root[256];
 
@@ -253,6 +282,7 @@ int main(int argc, char **argv) {
     midi_bytes();
     note_map();
     straight();
+    iambic_sequences();
     usb_ids(root);
     printf("%d of %d cases right\n", good, cases);
     return good == cases ? 0 : 1;

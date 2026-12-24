@@ -51,15 +51,17 @@ paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
     paddle_el_t next;
 
     iambic_paddles(k, dit, dah);
-    /* A squeeze let go: mode A ends with the element just sent, B sends the other one too */
-    if (!k->mode_b && k->squeeze && !dit && !dah && !k->kept) {
-        k->dit_mem = k->dah_mem = false;
-    }
-    if (k->dit_mem || k->dah_mem) {
-        next = k->dit_mem ? PADDLE_DIT : PADDLE_DAH;
-    } else if (dit) {   /* a squeeze from idle starts with a dit */
+    if (dit && !dah) {
         next = PADDLE_DIT;
-    } else if (dah) {
+    } else if (dah && !dit) {
+        next = PADDLE_DAH;
+    } else if (dit && dah) {
+        /* A squeeze alternates from its last element. From idle it starts with a dit. */
+        next = k->last == PADDLE_DAH ? PADDLE_DIT :
+               k->last == PADDLE_DIT ? PADDLE_DAH : PADDLE_DIT;
+    } else if (k->mode_b && k->dit_mem) {
+        next = PADDLE_DIT;
+    } else if (k->mode_b && k->dah_mem) {
         next = PADDLE_DAH;
     } else {
         next = PADDLE_NONE;
