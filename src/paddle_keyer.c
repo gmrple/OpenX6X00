@@ -400,7 +400,7 @@ static void wait_until(const struct timespec *deadline) {
     for (;;) {
         struct timespec t = {0, left || right || keyed ? 20000000L : 500000000L};   /* keyed: a mode change soon */
         struct pollfd   p[FD_N];
-        /*
+
         for (int i = 0; i < FD_N; i++) {
             int n = atomic_exchange(&new_fd[i], FD_NONE);
             
@@ -418,7 +418,7 @@ static void wait_until(const struct timespec *deadline) {
                 if (i == FD_SER && n >= 0 && ioctl(n, TIOCMGET, &ser_last) < 0) ser_last = 0;
             }
         }
-        */
+
         if (deadline != NULL) {
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -484,24 +484,6 @@ static void * keyer_thread(void *arg) {
     (void)arg;
 
     struct pollfd   p[FD_N];
-
-    for (int i = 0; i < FD_N; i++) {
-        int n = atomic_exchange(&new_fd[i], FD_NONE);
-        
-        if (n != FD_NONE) {
-            fd_close(i);
-            if (n >= 0) {
-                fd[i] = n;
-                atomic_fetch_or(&open_bits, 1u << i);
-            }
-            if (i == FD_MIDI && n >= 0 && (midi_sc = smartcw_fd(n))) {
-                atomic_store(&midi_sc_shown, true);
-                LV_LOG_USER("Paddle: the MIDI port is SmartCW's");
-            }
-            midi = (paddle_midi_t){0};
-            if (i == FD_SER && n >= 0 && ioctl(n, TIOCMGET, &ser_last) < 0) ser_last = 0;
-        }
-    }
 
     for (;;) {
         struct timespec t;
