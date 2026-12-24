@@ -50,6 +50,9 @@ void iambic_paddles(iambic_t *k, bool dit, bool dah) {
 void iambic_remember(iambic_t *k, bool dit, bool dah) {
     k->dit_press |= dit;
     k->dah_press |= dah;
+    if (!dit && !dah) {
+        k->dit_mem = k->dah_mem = false;
+    }
 }
 
 paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
@@ -308,7 +311,7 @@ static void press(int side, bool on) {
     } else {
         return;
     }
-    if (on && remembering) {
+    if (remembering) {
         iambic_remember(&k, dit(), dah());
     }
 }

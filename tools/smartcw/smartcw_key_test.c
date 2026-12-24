@@ -289,6 +289,16 @@ static void iambic_sequences(void) {
     check(iambic_next(&k, true, true) == PADDLE_DIT, "Mode B squeeze starts with dit");
     check(iambic_next(&k, false, false) == PADDLE_DAH, "Mode B finishes the squeezed dah");
     check(iambic_next(&k, false, false) == PADDLE_NONE, "Mode B stops after the finish");
+
+    k = (iambic_t){.mode_b = true};
+    check(iambic_next(&k, true, true) == PADDLE_DIT, "Mode B squeeze starts with dit");
+    check(k.dah_mem, "Mode B remembers the alternate while the squeeze continues");
+    iambic_remember(&k, false, false);
+    check(iambic_next(&k, false, false) == PADDLE_NONE, "release in the gap cancels the extra dah");
+
+    k = (iambic_t){.mode_b = true};
+    check(iambic_next(&k, true, true) == PADDLE_DIT, "Mode B squeeze starts with dit");
+    check(iambic_next(&k, false, false) == PADDLE_DAH, "release during the mark still sends the Mode B extra");
 }
 
 int main(int argc, char **argv) {

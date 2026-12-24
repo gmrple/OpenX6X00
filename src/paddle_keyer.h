@@ -36,7 +36,7 @@ typedef struct {
 /* The paddles as they are now, while the last element and its space are on */
 void iambic_paddles(iambic_t *k, bool dit, bool dah);
 
-/* Remember paddle states across an input interval; true values are never cleared by releases */
+/* Remember presses across an input interval; all-up during spacing cancels a pending B extra element */
 void iambic_remember(iambic_t *k, bool dit, bool dah);
 
 /* The element after the last one and its space: NONE, the keyer stops */
