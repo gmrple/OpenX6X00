@@ -47,9 +47,17 @@ void iambic_paddles(iambic_t *k, bool dit, bool dah) {
     }
 }
 
+void iambic_remember(iambic_t *k, bool dit, bool dah) {
+    k->dit_press |= dit;
+    k->dah_press |= dah;
+}
+
 paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
     paddle_el_t next;
 
+    dit |= k->dit_press;
+    dah |= k->dah_press;
+    k->dit_press = k->dah_press = false;
     iambic_paddles(k, dit, dah);
     if (dit && !dah) {
         next = PADDLE_DIT;
@@ -67,7 +75,9 @@ paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
         next = PADDLE_NONE;
     }
     k->dit_mem = k->dah_mem = k->squeeze = k->kept = false;
-    k->last     = next;
+    if (next != PADDLE_NONE) {
+        k->last = next;
+    }
     k->other_on = other_held(k, dit, dah);
     iambic_paddles(k, dit, dah);   /* still squeezed as the new element starts */
     return next;
@@ -230,6 +240,7 @@ static paddle_midi_t midi;
 static bool          left, right;     /* the paddles held */
 static bool          keyed;
 static bool          sending;         /* the keyer here is on an element or its space */
+static bool          remembering;     /* input presses are latched in paddle spacing, not during a mark */
 static iambic_t      k;
 static bool          midi_sc;         /* the MIDI port is SmartCW's */
 static atomic_bool   midi_sc_shown;   /* the same, for the PADDLE card */
@@ -297,7 +308,9 @@ static void press(int side, bool on) {
     } else {
         return;
     }
-    iambic_paddles(&k, dit(), dah());
+    if (on && remembering) {
+        iambic_remember(&k, dit(), dah());
+    }
 }
 
 /* A press or release from a source: a paddle, or with Learn on what was pressed */
@@ -489,19 +502,22 @@ static void * keyer_thread(void *arg) {
         struct timespec t;
         paddle_el_t     el;
 
+        remembering = true;
         wait_until(NULL);
+        remembering = false;
+        k.mode_b = param_i_get(cfg_iambic_mode) == radio_iambic_b;
         key(false);       /* SmartCW's element ended */
-        k = (iambic_t){.mode_b = param_i_get(cfg_iambic_mode) == radio_iambic_b};
         clock_gettime(CLOCK_MONOTONIC, &t);
         sending = true;
         while (!atomic_load(&halt) && (el = iambic_next(&k, dit(), dah())) != PADDLE_NONE) {
             long dit_nsec = 1200000000L / param_i_get(cfg_key_speed);
-            struct timespec target = t;
-            
+            remembering = false;
             key(true);
             wait_nsec(&t, el == PADDLE_DIT ? dit_nsec : (long)(dit_nsec * param_f_get(cfg_key_ratio)));
             key(false);
+            remembering = true;
             wait_nsec(&t, dit_nsec);
+            remembering = false;
         }
         sending = false;
     }

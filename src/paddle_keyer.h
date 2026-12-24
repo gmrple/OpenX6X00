@@ -29,11 +29,15 @@ typedef struct {
     bool        other_on;           /* the other paddle held since the element started: a squeeze going on */
     bool        kept;               /* the squeeze ended with the other paddle, pressed during the element,
                                      * still held: mode A keeps its memory */
-    paddle_el_t last;               /* the element on (with its space), NONE when idle */
+    bool        dit_press, dah_press; /* pressed during the input interval before the next element */
+    paddle_el_t last;               /* last element sent; retained while idle for squeeze alternation */
 } iambic_t;
 
 /* The paddles as they are now, while the last element and its space are on */
 void iambic_paddles(iambic_t *k, bool dit, bool dah);
+
+/* Remember paddle states across an input interval; true values are never cleared by releases */
+void iambic_remember(iambic_t *k, bool dit, bool dah);
 
 /* The element after the last one and its space: NONE, the keyer stops */
 paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah);

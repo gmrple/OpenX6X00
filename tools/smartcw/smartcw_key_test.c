@@ -269,6 +269,22 @@ static void iambic_sequences(void) {
     check(iambic_next(&k, true, true) == PADDLE_DIT, "K alternates to dit");
     check(iambic_next(&k, true, false) == PADDLE_DIT, "K ends on a held dit");
 
+    k = (iambic_t){0};
+    iambic_remember(&k, true, false);
+    iambic_remember(&k, false, false);
+    check(iambic_next(&k, false, false) == PADDLE_DIT, "a dit tap survives its release in the gap");
+    check(!k.dit_press && !k.dah_press, "the remembered press is consumed once");
+
+    k = (iambic_t){.last = PADDLE_DIT};
+    iambic_remember(&k, true, false);
+    iambic_remember(&k, false, true);
+    check(iambic_next(&k, false, false) == PADDLE_DAH, "both paddle taps alternate after a dit");
+    check(iambic_next(&k, false, false) == PADDLE_NONE, "no further input ends the character");
+    check(k.last == PADDLE_DAH, "the last element is retained while idle");
+    iambic_remember(&k, true, false);
+    iambic_remember(&k, false, true);
+    check(iambic_next(&k, false, false) == PADDLE_DIT, "both paddle taps alternate after idle");
+
     k = (iambic_t){.mode_b = true};
     check(iambic_next(&k, true, true) == PADDLE_DIT, "Mode B squeeze starts with dit");
     check(iambic_next(&k, false, false) == PADDLE_DAH, "Mode B finishes the squeezed dah");
