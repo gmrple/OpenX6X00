@@ -28,6 +28,24 @@ static bool other_held(const iambic_t *k, bool dit, bool dah) {
 }
 
 void iambic_paddles(iambic_t *k, bool dit, bool dah) {
+    k->dit_mem = dit;
+    k->dah_mem = dah;
+    if (dit && dah) { 
+        k->squeeze = true;
+        if (PADDLE_NONE == k->first) {
+            k->first = PADDLE_DIT;
+        }
+    } else {
+        k->squeeze = false;
+        if (dit) {
+            k->first = dit;
+        } else if (dah) { 
+            k->first = dah;
+        } else {
+            k->first = PADDLE_NONE;
+        }
+    }
+    /*
     if (remember)
     {
         k->dit_mem |= dit;
@@ -46,7 +64,25 @@ void iambic_paddles(iambic_t *k, bool dit, bool dah) {
                 k->squeeze = true;
             }
         }
-    }
+    } else {
+        k->dit_mem = dit;
+        k->dah_mem = dah;
+        if (dit && dah) { 
+            k->squeeze = true;
+            if (PADDLE_NONE == k->first)
+                k->first = PADDLE_DIT;
+        } else {
+            k->squeeze = false;
+            if (dit) {
+                k->first = dit;
+            } else if (dah) { 
+                k->first = dah;
+            } else {
+                k->first = PADDLE_NONE;
+            }
+        }
+
+    }*/
 }
 
 paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
