@@ -30,6 +30,7 @@ typedef struct {
     bool        kept;               /* the squeeze ended with the other paddle, pressed during the element,
                                      * still held: mode A keeps its memory */
     paddle_el_t last;               /* the element on (with its space), NONE when idle */
+    paddle_el_t first;              /* the first element of a squeeze */
 } iambic_t;
 
 /* The paddles as they are now, while the last element and its space are on */

@@ -19,56 +19,59 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* don't necessarilly want this state shared, but putting it here for now */
+static bool remember;
+
 /* The paddle that is not the element's own: its press is the one remembered */
 static bool other_held(const iambic_t *k, bool dit, bool dah) {
     return k->last == PADDLE_DIT ? dah : k->last == PADDLE_DAH ? dit : false;
 }
 
 void iambic_paddles(iambic_t *k, bool dit, bool dah) {
-    bool o = other_held(k, dit, dah);
-
-    if (!o) {
-        k->other_on = false;    /* let go: pressed again, it is a press of its own */
-    }
-    if (k->last == PADDLE_DIT && dah) {
-        k->dah_mem = true;
-    }
-    if (k->last == PADDLE_DAH && dit) {
-        k->dit_mem = true;
-    }
-    if (dit && dah) {
-        k->squeeze = true;
-        k->kept    = false;
-    } else if (k->squeeze && o && !k->other_on) {
-        /* The squeeze ended with the other paddle still held, and that one was pressed during
-         * the element: a press of its own that only overlapped. Right-left-right for a K with
-         * the dit down just before the dah is let go: mode A dropped the dit, and sent M */
-        k->kept = true;
+    if (remember)
+    {
+        k->dit_mem |= dit;
+        k->dah_mem |= dah;
+        if (!k->squeeze) {
+            if (k->dit_mem) {
+                k->squeeze = true;
+                k->first = PADDLE_DIT;
+            }
+            else if (k->dah_mem)
+            {
+                k->squeeze = true;
+                k->first = PADDLE_DAH;
+            }
+        }
     }
 }
 
 paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
     paddle_el_t next;
 
-    iambic_paddles(k, dit, dah);
-    /* A squeeze let go: mode A ends with the element just sent, B sends the other one too */
-    if (!k->mode_b && k->squeeze && !dit && !dah && !k->kept) {
-        k->dit_mem = k->dah_mem = false;
-    }
-    if (k->dit_mem || k->dah_mem) {
-        next = k->dit_mem ? PADDLE_DIT : PADDLE_DAH;
-    } else if (dit) {   /* a squeeze from idle starts with a dit */
-        next = PADDLE_DIT;
-    } else if (dah) {
-        next = PADDLE_DAH;
+    if (k->squeeze)
+    {
+        if (k->last==PADDLE_DIT) {
+            next = PADDLE_DAH;
+        }
+        else if (k->last==PADDLE_DAH) {
+            next = PADDLE_DIT;
+        }
+        else {
+            next = k->first;
+        }
     } else {
-        next = PADDLE_NONE;
+        if (k->dah_mem){
+            next = PADDLE_DAH;
+        } else if (k->dit_mem) {
+            next = PADDLE_DIT
+        } else {
+            next = PADDLE_NONE
+        }
+        k->dit_mem = k->dah_mem = k->squeeze = false;
+        k->last = next;
+        return next;
     }
-    k->dit_mem = k->dah_mem = k->squeeze = k->kept = false;
-    k->last     = next;
-    k->other_on = other_held(k, dit, dah);
-    iambic_paddles(k, dit, dah);   /* still squeezed as the new element starts */
-    return next;
 }
 
 int paddle_side(paddle_src_t src, int code, int map, bool swap) {
@@ -287,11 +290,11 @@ static void key(bool on) {
 }
 
 /* A paddle pressed or let go: 1 left, 2 right, 0 none */
-static void press(int side, bool on) {
+static void press(int side, bool state) {
     if (side == 1) {
-        left = on;
+        left = state;
     } else if (side == 2) {
-        right = on;
+        right = state;
     } else {
         return;
     }
@@ -480,6 +483,7 @@ static void wait_nsec(struct timespec *t, long nsec) {
 
 static void * keyer_thread(void *arg) {
     (void)arg;
+    remember = false;
     for (;;) {
         struct timespec t;
         paddle_el_t     el;
@@ -517,7 +521,9 @@ static void * keyer_thread(void *arg) {
             key(true);
             wait_nsec(&t, el == PADDLE_DIT ? dit_nsec : (long)(dit_nsec * param_f_get(cfg_key_ratio)));
             key(false);
+            remember = true;
             wait_nsec(&t, dit_nsec);
+            remember = false;
         }
         sending = false;
     }
