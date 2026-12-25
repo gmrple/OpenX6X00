@@ -19,9 +19,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* don't necessarilly want this state shared, but putting it here for now */
-static bool remember;
-
 /* The paddle that is not the element's own: its press is the one remembered */
 static bool other_held(const iambic_t *k, bool dit, bool dah) {
     return k->last == PADDLE_DIT ? dah : k->last == PADDLE_DAH ? dit : false;
@@ -45,44 +42,6 @@ void iambic_paddles(iambic_t *k, bool dit, bool dah) {
             k->first = PADDLE_NONE;
         }
     }
-    /*
-    if (remember)
-    {
-        k->dit_mem |= dit;
-        k->dah_mem |= dah;
-        if (!k->squeeze) {
-            if (PADDLE_NONE == k->first) {
-                if (k->dit_mem) {
-                    k->first = PADDLE_DIT;
-                }
-                else if (k->dah_mem)
-                {
-                    k->first = PADDLE_DAH;
-                }
-            }
-            if (k->dit_mem && k->dah_mem) {
-                k->squeeze = true;
-            }
-        }
-    } else {
-        k->dit_mem = dit;
-        k->dah_mem = dah;
-        if (dit && dah) { 
-            k->squeeze = true;
-            if (PADDLE_NONE == k->first)
-                k->first = PADDLE_DIT;
-        } else {
-            k->squeeze = false;
-            if (dit) {
-                k->first = dit;
-            } else if (dah) { 
-                k->first = dah;
-            } else {
-                k->first = PADDLE_NONE;
-            }
-        }
-
-    }*/
 }
 
 paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
@@ -526,7 +485,7 @@ static void wait_nsec(struct timespec *t, long nsec) {
 
 static void * keyer_thread(void *arg) {
     (void)arg;
-    remember = true;
+    
     for (;;) {
         struct timespec t;
         paddle_el_t     el;
@@ -560,11 +519,9 @@ static void * keyer_thread(void *arg) {
         sending = true;
         while (!atomic_load(&halt) && (el = iambic_next(&k, dit(), dah())) != PADDLE_NONE) {
             long dit_nsec = 1200000000L / param_i_get(cfg_key_speed);
-            remember = false;
             key(true);
             wait_nsec(&t, el == PADDLE_DIT ? dit_nsec : (long)(dit_nsec * param_f_get(cfg_key_ratio)));
             key(false);
-            remember = true;
             wait_nsec(&t, dit_nsec);
         }
         sending = false;
