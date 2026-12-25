@@ -62,7 +62,7 @@ paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
         }
         else {
             if (k->first != PADDLE_NONE) { 
-                next = k->first
+                next = k->first;
             } else {
                 next = PADDLE_DIT;
             }
