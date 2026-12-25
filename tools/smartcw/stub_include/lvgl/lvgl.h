@@ -4,3 +4,4 @@
 #include <stdio.h>
 
 #define LV_LOG_USER(...) (printf("  log: "), printf(__VA_ARGS__), printf("\n"))
+#define LV_LOG_INFO(...) (printf("  info: "), printf(__VA_ARGS__), printf("\n"))

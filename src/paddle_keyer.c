@@ -1,12 +1,12 @@
 /*
  *  SPDX-License-Identifier: LGPL-2.1-or-later
  *
- *  The USB paddle (see paddle_keyer.h). A thread of its own reads the paddle from a second copy
- *  of the keyboard's events, a second keyboard (the Vail adapter's Ctrl keys), the buttons of a
+ *  The USB paddle (see paddle_keyer.h). An input thread reads the paddle from a second copy of
+ *  the keyboard's events, a second keyboard (the Vail adapter's Ctrl keys), the buttons of a
  *  paddle that shows up as a mouse, a USB MIDI port and the modem lines of a USB serial port,
- *  with their real press and release, and keys the radio as the CW messages do
- *  (radio_set_morse_key). Elements are timed on CLOCK_MONOTONIC deadlines. On SmartCW's MIDI port
- *  its keyed notes key the radio as they come, its paddle notes go to the keyer here.
+ *  with their real press and release. It signals a keyer thread, which keys the radio as the CW
+ *  messages do (radio_set_morse_key). Elements are timed on CLOCK_MONOTONIC deadlines. On
+ *  SmartCW's MIDI port its keyed notes key the radio as they come, its paddle notes go to the keyer.
  */
 
 #define _GNU_SOURCE   /* ppoll */
@@ -195,6 +195,7 @@ bool smartcw_down(const smartcw_key_t *s) {
 
 #include "lvgl/lvgl.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
 #include <poll.h>
@@ -223,6 +224,11 @@ static atomic_uint open_bits;   /* 1 << FD_* open */
 static atomic_bool halt;        /* paddle_keyer_stop() */
 static atomic_bool learning;
 static atomic_int  learned = -1;
+static pthread_mutex_t state_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  state_cond;
+static pthread_once_t  state_once = PTHREAD_ONCE_INIT;
+static int             state_init_rc;
+static bool            state_changed;
 static int           fd[FD_N] = {-1, -1, -1, -1, -1};
 static dev_t         fd_rdev[FD_N];   /* what the scan handed over: a new one (unplugged and back) opens again */
 static ino_t         fd_ino[FD_N];
@@ -238,8 +244,34 @@ static bool          midi_sc;         /* the MIDI port is SmartCW's */
 static atomic_bool   midi_sc_shown;   /* the same, for the PADDLE card */
 static smartcw_key_t sc;              /* SmartCW's keyed notes */
 
+static void state_sync_init(void) {
+    pthread_condattr_t attr;
+    int                rc = pthread_condattr_init(&attr);
+
+    if (rc == 0) {
+        rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        if (rc == 0) rc = pthread_cond_init(&state_cond, &attr);
+        pthread_condattr_destroy(&attr);
+    }
+    state_init_rc = rc;
+}
+
+/* state_mutex is held */
+static void state_signal_locked(void) {
+    state_changed = true;
+    int rc = pthread_cond_signal(&state_cond);
+
+    if (rc != 0) LV_LOG_USER("Paddle: can't signal keyer thread: %s", strerror(rc));
+}
+
 void paddle_keyer_stop(void) {
     atomic_store(&halt, true);
+    pthread_once(&state_once, state_sync_init);
+    if (state_init_rc == 0) {
+        pthread_mutex_lock(&state_mutex);
+        state_signal_locked();
+        pthread_mutex_unlock(&state_mutex);
+    }
 }
 
 bool paddle_keyer_active(void) {
@@ -285,26 +317,42 @@ static bool dah(void) {
 }
 
 static void key(bool on) {
-    if (on != keyed) {
-        keyed = on;
+    bool changed;
+
+    pthread_mutex_lock(&state_mutex);
+    changed = on != keyed;
+    keyed   = on;
+    pthread_mutex_unlock(&state_mutex);
+    if (changed) {
         radio_set_morse_key(on);
     }
 }
 
 /* A paddle pressed or let go: 1 left, 2 right, 0 none */
 static void press(int side, bool state) {
+    bool changed;
+
+    pthread_mutex_lock(&state_mutex);
     if (side == 1) {
+        changed = left != state;
         left = state;
     } else if (side == 2) {
+        changed = right != state;
         right = state;
     } else {
+        pthread_mutex_unlock(&state_mutex);
         return;
     }
-    iambic_paddles(&k, dit(), dah());
+    if (changed) {
+        iambic_paddles(&k, dit(), dah());
+        state_signal_locked();
+    }
+    pthread_mutex_unlock(&state_mutex);
 }
 
 /* A press or release from a source: a paddle, or with Learn on what was pressed */
 static void got(paddle_src_t src, int code, bool on) {
+    if (src != PADDLE_SRC_MIDI) LV_LOG_INFO("Paddle input: source=%d code=%d %s", src, code, on ? "down" : "up");
     if (atomic_load(&learning)) {
         int none = -1;
 
@@ -319,8 +367,12 @@ static void got(paddle_src_t src, int code, bool on) {
  * USB paddle does not stop, so neither does SmartCW). The first source keeps the key: two at once would make
  * neither's characters, and an element of SmartCW's that came in during another's is dropped whole */
 static bool smartcw_busy(void) {
-    return sending || (keyed && !smartcw_down(&sc)) || atomic_load(&halt) || !paddle_keyer_active() ||
-           cw_encoder_state() != CW_ENCODER_IDLE;
+    bool busy;
+
+    pthread_mutex_lock(&state_mutex);
+    busy = sending || (keyed && !smartcw_down(&sc));
+    pthread_mutex_unlock(&state_mutex);
+    return busy || atomic_load(&halt) || !paddle_keyer_active() || cw_encoder_state() != CW_ENCODER_IDLE;
 }
 
 /* A MIDI note. SmartCW's keyed notes (MIDI mode "keyed") key the radio as a straight key whatever the KEY mode:
@@ -330,11 +382,20 @@ static bool smartcw_busy(void) {
 static void midi_note(int note, bool on) {
     smartcw_note_t what = midi_sc ? smartcw_note(note, param_i_get(cfg_paddle_swap)) : SMARTCW_OTHER;
 
+    LV_LOG_INFO("Paddle MIDI: note=%d %s", note, on ? "on" : "off");
     if (on && atomic_load(&learning)) {
         what = SMARTCW_OTHER;
     }
     switch (what) {
-        case SMARTCW_KEYED: smartcw_keyed(&sc, note, on, on && smartcw_busy()); break;
+        case SMARTCW_KEYED: {
+            bool busy = on && smartcw_busy();
+
+            pthread_mutex_lock(&state_mutex);
+            smartcw_keyed(&sc, note, on, busy);
+            state_signal_locked();
+            pthread_mutex_unlock(&state_mutex);
+            break;
+        }
         case SMARTCW_LEFT:  press(1, on); break;
         case SMARTCW_RIGHT: press(2, on); break;
         case SMARTCW_NONE:  break;
@@ -356,13 +417,20 @@ static bool smartcw_fd(int n) {
 static void fd_close(int i) {
     if (fd[i] >= 0) close(fd[i]);
     fd[i] = -1;
-    left  = right = false;
     fd_sync[i] = (evdev_sync_t){0};
+
+    pthread_mutex_lock(&state_mutex);
+    bool changed = left || right;
+    left = right = false;
+    if (changed) iambic_paddles(&k, dit(), dah());
     if (i == FD_MIDI) {   /* SmartCW unplugged: its key goes up as the thread looks next, at once */
+        changed |= sc.held || sc.drop;
         sc      = (smartcw_key_t){0};
         midi_sc = false;
         atomic_store(&midi_sc_shown, false);
     }
+    if (changed) state_signal_locked();
+    pthread_mutex_unlock(&state_mutex);
     atomic_fetch_and(&open_bits, ~(1u << i));
 }
 
@@ -397,12 +465,14 @@ static void resync(int i) {
     LV_LOG_USER("Paddle: events lost, %d let go, %d pressed meanwhile left alone", released, missed);
 }
 
-/* Reads the paddle until the deadline; with none, until something comes (a held paddle looks
- * again soon: it may be waiting for a CW message it stopped) */
-static void wait_until(const struct timespec *deadline) {
+/* The input thread: drains device events independently of the keyer's element timing */
+static void *wait_until(void *arg) {
+    (void)arg;
+
     for (;;) {
-        struct timespec t = {0, left || right || keyed ? 20000000L : 500000000L};   /* keyed: a mode change soon */
+        struct timespec t;
         struct pollfd   p[FD_N];
+        bool            active;
 
         for (int i = 0; i < FD_N; i++) {
             int n = atomic_exchange(&new_fd[i], FD_NONE);
@@ -421,18 +491,11 @@ static void wait_until(const struct timespec *deadline) {
                 if (i == FD_SER && n >= 0 && ioctl(n, TIOCMGET, &ser_last) < 0) ser_last = 0;
             }
         }
-        if (deadline) {
-            struct timespec now;
 
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            t.tv_sec  = deadline->tv_sec - now.tv_sec;
-            t.tv_nsec = deadline->tv_nsec - now.tv_nsec;
-            if (t.tv_nsec < 0) {
-                t.tv_sec--;
-                t.tv_nsec += 1000000000L;
-            }
-            if (t.tv_sec < 0) return;
-        }
+        pthread_mutex_lock(&state_mutex);
+        active = left || right || keyed || sending;
+        pthread_mutex_unlock(&state_mutex);
+        t = (struct timespec){0, active ? 20000000L : 500000000L};   /* keyed: a mode change soon */
         /* ponytail: the modem lines are polled every 2 ms; a TIOCMIWAIT thread if it ever matters */
         if (fd[FD_SER] >= 0 && (t.tv_sec > 0 || t.tv_nsec > 2000000L)) {
             t.tv_sec  = 0;
@@ -472,7 +535,40 @@ static void wait_until(const struct timespec *deadline) {
             }
         }
         if (fd[FD_SER] >= 0) ser_read();
-        if (!deadline) return;
+    }
+    return NULL;
+}
+
+/* Wait through a timed element or until an input change while idle. The input thread takes the
+ * mutex while updating state and signals this condition; timed waits ignore early signals. */
+static void keyer_wait_until(const struct timespec *deadline) {
+    int rc = 0;
+
+    pthread_mutex_lock(&state_mutex);
+    do {
+        struct timespec until;
+
+        if (deadline != NULL && atomic_load(&halt)) break;
+        if (state_changed) {
+            state_changed = false;
+            if (deadline == NULL) break;
+        }
+        if (deadline != NULL) {
+            until = *deadline;
+        } else {
+            clock_gettime(CLOCK_MONOTONIC, &until);
+            until.tv_nsec += (left || right || keyed ? 20000000L : 500000000L);
+            until.tv_sec += until.tv_nsec / 1000000000L;
+            until.tv_nsec %= 1000000000L;
+        }
+        rc = pthread_cond_timedwait(&state_cond, &state_mutex, &until);
+        if (rc == ETIMEDOUT) break;
+        if (rc != 0) break;
+    } while (true);
+    pthread_mutex_unlock(&state_mutex);
+
+    if (rc != 0 && rc != ETIMEDOUT) {
+        LV_LOG_USER("Paddle: keyer wait failed: %s", strerror(rc));
     }
 }
 
@@ -480,51 +576,75 @@ static void wait_nsec(struct timespec *t, long nsec) {
     t->tv_nsec += nsec;
     t->tv_sec += t->tv_nsec / 1000000000L;
     t->tv_nsec %= 1000000000L;
-    wait_until(t);
+    keyer_wait_until(t);
 }
 
 static void * keyer_thread(void *arg) {
     (void)arg;
-    
+
     for (;;) {
         struct timespec t;
         paddle_el_t     el;
 
-        wait_until(NULL);
+        keyer_wait_until(NULL);
         if (!paddle_keyer_active() || cw_encoder_state() != CW_ENCODER_IDLE) {
+            pthread_mutex_lock(&state_mutex);
             smartcw_drop(&sc);   /* the rest of an element of SmartCW's is not keyed when CW comes back */
+            pthread_mutex_unlock(&state_mutex);
             key(false);   /* a message on air: the press stopped it (keyboard.c), the paddle goes after */
             continue;
         }
         if (atomic_load(&halt)) {
             key(false);
+            pthread_mutex_lock(&state_mutex);
             smartcw_drop(&sc);
-            while (left || right || sc.held) {
-                wait_until(NULL);
+            pthread_mutex_unlock(&state_mutex);
+            for (;;) {
+                bool held;
+
+                pthread_mutex_lock(&state_mutex);
+                held = left || right || sc.held;
+                pthread_mutex_unlock(&state_mutex);
+                if (!held) break;
+                keyer_wait_until(NULL);
             }
             atomic_store(&halt, false);
             continue;
         }
-        if (smartcw_down(&sc)) {
+        pthread_mutex_lock(&state_mutex);
+        bool smartcw_is_down = smartcw_down(&sc);
+        bool left_is_down = left;
+        k.mode_b = param_i_get(cfg_iambic_mode) == radio_iambic_b;
+        pthread_mutex_unlock(&state_mutex);
+        if (smartcw_is_down) {
             key(true);    /* SmartCW keys: the paddles here wait until it is up */
             continue;
         }
         if (param_i_get(cfg_key_mode) == radio_key_manual) {
-            key(left);    /* a straight key */
+            key(left_is_down);    /* a straight key */
             continue;
         }
         key(false);       /* SmartCW's element ended */
-        k = (iambic_t){.mode_b = param_i_get(cfg_iambic_mode) == radio_iambic_b};
         clock_gettime(CLOCK_MONOTONIC, &t);
+        pthread_mutex_lock(&state_mutex);
         sending = true;
-        while (!atomic_load(&halt) && (el = iambic_next(&k, dit(), dah())) != PADDLE_NONE) {
+        pthread_mutex_unlock(&state_mutex);
+        while (!atomic_load(&halt)) {
+            pthread_mutex_lock(&state_mutex);
+            el = iambic_next(&k, dit(), dah());
+            pthread_mutex_unlock(&state_mutex);
+            if (el == PADDLE_NONE) break;
+
             long dit_nsec = 1200000000L / param_i_get(cfg_key_speed);
+
             key(true);
             wait_nsec(&t, el == PADDLE_DIT ? dit_nsec : (long)(dit_nsec * param_f_get(cfg_key_ratio)));
             key(false);
             wait_nsec(&t, dit_nsec);
         }
+        pthread_mutex_lock(&state_mutex);
         sending = false;
+        pthread_mutex_unlock(&state_mutex);
     }
     return NULL;
 }
@@ -536,11 +656,39 @@ static void * keyer_thread(void *arg) {
 static bool settings_ready, handed;
 
 static void keyer_start(void) {
-    static pthread_t thread;
-    static bool      started;
+    static pthread_t reader, thread;
+    static bool      reader_started, started, state_ready;
+    int              rc;
 
-    if (settings_ready && handed && !started) {
-        started = pthread_create(&thread, NULL, keyer_thread, NULL) == 0;
+    if (!settings_ready || !handed) return;
+
+    rc = pthread_once(&state_once, state_sync_init);
+    if (rc != 0 || state_init_rc != 0) {
+        LV_LOG_USER("Paddle: can't initialize keyer synchronization: %s",
+                    strerror(rc != 0 ? rc : state_init_rc));
+        return;
+    }
+    if (!state_ready) {
+        pthread_mutex_lock(&state_mutex);
+        k = (iambic_t){.mode_b = param_i_get(cfg_iambic_mode) == radio_iambic_b};
+        pthread_mutex_unlock(&state_mutex);
+        state_ready = true;
+    }
+    if (!reader_started) {
+        rc = pthread_create(&reader, NULL, wait_until, NULL);
+        if (rc != 0) {
+            LV_LOG_USER("Paddle: input thread could not start: %s", strerror(rc));
+            return;
+        }
+        reader_started = true;
+    }
+    if (!started) {
+        rc = pthread_create(&thread, NULL, keyer_thread, NULL);
+        if (rc != 0) {
+            LV_LOG_USER("Paddle: keyer thread could not start: %s", strerror(rc));
+            return;
+        }
+        started = true;
     }
 }
 
