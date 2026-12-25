@@ -348,6 +348,7 @@ static void press(int side, bool state) {
         state_signal_locked();
     }
     pthread_mutex_unlock(&state_mutex);
+    LV_LOG_INFO("Paddle input: side=%s %s", (side==1 ? "left" : (side==2 ? "right" : "none")), state ? "down" : "up");
 }
 
 /* A press or release from a source: a paddle, or with Learn on what was pressed */
