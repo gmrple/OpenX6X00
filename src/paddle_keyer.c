@@ -25,8 +25,8 @@ static bool other_held(const iambic_t *k, bool dit, bool dah) {
 }
 
 void iambic_paddles(iambic_t *k, bool dit, bool dah) {
-    k->dit_mem |= dit;
-    k->dah_mem |= dah;
+    k->dit_mem = dit;
+    k->dah_mem = dah;
     if (k->dit_mem && k->dah_mem) { 
         k->squeeze = true;
         if (PADDLE_NONE == k->first) {
