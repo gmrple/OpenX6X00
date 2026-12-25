@@ -61,7 +61,11 @@ paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
             next = PADDLE_DIT;
         }
         else {
-            next = k->first;
+            if (k->first != PADDLE_NONE) { 
+                next = k->first
+            } else {
+                next = PADDLE_DIT;
+            }
         }
     } else {
         if (k->dah_mem){
@@ -70,11 +74,11 @@ paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
             next = PADDLE_DIT;
         } else {
             next = PADDLE_NONE;
-        }
-        k->dit_mem = k->dah_mem = k->squeeze = false;
-        k->last = next;
-        return next;
+        }   
     }
+    k->dit_mem = k->dah_mem = k->squeeze = false;
+    k->last = next;
+    return next;
 }
 
 int paddle_side(paddle_src_t src, int code, int map, bool swap) {
@@ -526,7 +530,6 @@ static void * keyer_thread(void *arg) {
             key(false);
             remember = true;
             wait_nsec(&t, dit_nsec);
-            remember = false;
         }
         sending = false;
     }
