@@ -33,7 +33,7 @@ void iambic_paddles(iambic_t *k, bool dit, bool dah) {
         k->dit_mem |= dit;
         k->dah_mem |= dah;
         if (!k->squeeze) {
-            if (k->first = PADDLE_NONE) {
+            if (PADDLE_NONE == k->first) {
                 if (k->dit_mem) {
                     k->first = PADDLE_DIT;
                 }
@@ -54,14 +54,14 @@ paddle_el_t iambic_next(iambic_t *k, bool dit, bool dah) {
 
     if (k->squeeze)
     {
-        if (k->last==PADDLE_DIT) {
+        if (PADDLE_DIT == k->last) {
             next = PADDLE_DAH;
         }
-        else if (k->last==PADDLE_DAH) {
+        else if (PADDLE_DAH == k->last) {
             next = PADDLE_DIT;
         }
         else {
-            if (k->first != PADDLE_NONE) { 
+            if (PADDLE_DAH != k->first) { 
                 next = k->first;
             } else {
                 next = PADDLE_DIT;
