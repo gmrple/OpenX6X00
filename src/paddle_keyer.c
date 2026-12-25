@@ -25,9 +25,9 @@ static bool other_held(const iambic_t *k, bool dit, bool dah) {
 }
 
 void iambic_paddles(iambic_t *k, bool dit, bool dah) {
-    k->dit_mem = dit;
-    k->dah_mem = dah;
-    if (dit && dah) { 
+    k->dit_mem |= dit;
+    k->dah_mem |= dah;
+    if (k->dit_mem && k->dah_mem) { 
         k->squeeze = true;
         if (PADDLE_NONE == k->first) {
             k->first = PADDLE_DIT;
@@ -195,10 +195,12 @@ bool smartcw_down(const smartcw_key_t *s) {
 
 #include "lvgl/lvgl.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -535,12 +537,50 @@ static void * keyer_thread(void *arg) {
  * unmade (SEGV in cparam_i_get). With nothing handed over there is no thread */
 static bool settings_ready, handed;
 
+static int keyer_thread_create(pthread_t *thread) {
+    pthread_attr_t   attr;
+    struct sched_param param = {0};
+    int              rt_rc = pthread_attr_init(&attr), rc;
+
+    if (rt_rc == 0) {
+        int min = sched_get_priority_min(SCHED_RR);
+
+        if (min < 0) {
+            rt_rc = errno ? errno : EINVAL;
+        } else {
+            int max = sched_get_priority_max(SCHED_RR);
+
+            if (max < 0) {
+                rt_rc = errno ? errno : EINVAL;
+            } else {
+                param.sched_priority = min + 5;
+                if (param.sched_priority > max) param.sched_priority = max;
+                rt_rc = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+                if (rt_rc == 0) rt_rc = pthread_attr_setschedpolicy(&attr, SCHED_RR);
+                if (rt_rc == 0) rt_rc = pthread_attr_setschedparam(&attr, &param);
+                if (rt_rc == 0) rt_rc = pthread_create(thread, &attr, keyer_thread, NULL);
+            }
+        }
+        pthread_attr_destroy(&attr);
+        if (rt_rc == 0) return 0;
+    }
+
+    rc = pthread_create(thread, NULL, keyer_thread, NULL);
+    if (rc == 0) {
+        LV_LOG_USER("Paddle: real-time scheduling unavailable (%s); using normal priority", strerror(rt_rc));
+    } else {
+        LV_LOG_USER("Paddle: keyer thread could not start: %s (real-time attempt: %s)", strerror(rc),
+                    strerror(rt_rc));
+    }
+    return rc;
+}
+
 static void keyer_start(void) {
     static pthread_t thread;
     static bool      started;
 
     if (settings_ready && handed && !started) {
-        started = pthread_create(&thread, NULL, keyer_thread, NULL) == 0;
+        started = keyer_thread_create(&thread) == 0;
     }
 }
 
